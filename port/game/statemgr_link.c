@@ -233,5 +233,6 @@ static void statemgr_SetupLinkedRace(void)
     if (s->codes & 2)
         player_EnableHumanToHumanCheats(0);
     player_SetCheckForFreeRaceVar(s->codes, Player_nHumanCount);
+    net_link_ResolveInputDelay();
 }
 HY_PORT_AT(statemgr_SetupLinkedRace, 0x0016e2d0u)

@@ -80,9 +80,9 @@ typedef struct Network {
     char lobby_name[24];     /* last lobby hosted */
     char lobby_password[32]; /* its password ("" = none) */
     int lobby_max;           /* its player limit */
-    int lobby_delay;         /* its input delay: 0 = auto (1 on a LAN, 3 over the internet), 1-6 frames */
+    int lobby_delay;         /* its input delay: 0 = auto (by race size, at least 1 on a LAN, 3 online), 1-6 */
     HtGameOpts lobby_opts;   /* its game options ([Lobby Options]) */
-    int input_delay;         /* hydro.ini only: input delay without a lobby (every unit must agree) */
+    int input_delay;         /* hydro.ini only: input delay without a lobby, 0 = AUTO (default), 1-6 frames */
     int lan_port;            /* LAN lobby hosts listen on lan_port + 0..3 */
 } Network;
 

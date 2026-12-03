@@ -334,9 +334,13 @@ void settings_load(void)
     n->lobby_delay = GetPrivateProfileIntA("Network", "lobby_delay", 0, ini);
     if (n->lobby_delay < 0 || n->lobby_delay > 6)
         n->lobby_delay = 0;
-    n->input_delay = GetPrivateProfileIntA("Network", "input_delay", 1, ini);
-    if (n->input_delay < 1 || n->input_delay > 6)
-        n->input_delay = 1;
+    /* 0 = AUTO (the default). Builds before AUTO wrote their default of 1 on every save, so a 1 from
+     * before input_delay_auto was written is that default, not a choice: it becomes AUTO, once. */
+    n->input_delay = GetPrivateProfileIntA("Network", "input_delay", 0, ini);
+    if (n->input_delay < 0 || n->input_delay > 6)
+        n->input_delay = 0;
+    if (n->input_delay == 1 && !GetPrivateProfileIntA("Network", "input_delay_auto", 0, ini))
+        n->input_delay = 0;
     n->lan_port = GetPrivateProfileIntA("Network", "lan_port", 27960, ini);
     if (n->lan_port < 1024 || n->lan_port > 65535 - 3)
         n->lan_port = 27960;
@@ -378,6 +382,7 @@ void settings_save(void)
     WritePrivateProfileStringA("Network", "lobby_delay", buf, ini);
     snprintf(buf, sizeof buf, "%d", g_settings.net.input_delay);
     WritePrivateProfileStringA("Network", "input_delay", buf, ini);
+    WritePrivateProfileStringA("Network", "input_delay_auto", "1", ini); /* input_delay knows 0 = AUTO */
     snprintf(buf, sizeof buf, "%d", g_settings.net.lan_port);
     WritePrivateProfileStringA("Network", "lan_port", buf, ini);
     save_lobby_opts(&g_settings.net.lobby_opts, ini);

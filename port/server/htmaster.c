@@ -1,7 +1,7 @@
 /*
  * htmaster: the Hydro Thunder lobby master and relay (docs/network.md, "Lobbies").
  *
- *     htmaster [--port 27950] [--max-lobbies 256] [--delay-ms 0] [--verbose]
+ *     htmaster [--port 27950] [--max-lobbies 256] [--delay-ms 0] [--jitter-ms 0] [--loss-pct 0] [--verbose]
  *
  * Players list lobbies, create and join them here; all lobby traffic is relayed through this
  * one UDP port. Builds with the port's CMake (target htmaster) on Windows and Linux
@@ -33,7 +33,7 @@ static void log_line(const char *fmt, ...)
 
 int main(int argc, char **argv)
 {
-    int port = HTNET_MASTER_PORT, max_lobbies = 256, delay = 0, verbose = 0;
+    int port = HTNET_MASTER_PORT, max_lobbies = 256, delay = 0, jitter = 0, loss = 0, verbose = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc)
             port = atoi(argv[++i]);
@@ -41,13 +41,17 @@ int main(int argc, char **argv)
             max_lobbies = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--delay-ms") && i + 1 < argc)
             delay = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--jitter-ms") && i + 1 < argc)
+            jitter = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--loss-pct") && i + 1 < argc)
+            loss = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--verbose"))
             verbose = 1;
         else if (!strcmp(argv[i], "--version")) {
             printf("htmaster %s\n", HYDRO_VERSION);
             return 0;
         } else {
-            fprintf(stderr, "usage: htmaster [--port %d] [--max-lobbies 256] [--delay-ms 0] [--verbose] [--version]\n",
+            fprintf(stderr, "usage: htmaster [--port %d] [--max-lobbies 256] [--delay-ms 0] [--jitter-ms 0] [--loss-pct 0] [--verbose] [--version]\n",
                     HTNET_MASTER_PORT);
             return 2;
         }
@@ -57,7 +61,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "htmaster: can't open UDP port %d\n", port);
         return 1;
     }
-    lobby_server_set_delay(s, delay);
+    lobby_server_set_lag(s, delay, jitter, loss);
     lobby_server_set_verbose(s, verbose);
     log_line("htmaster %s on UDP port %d", HYDRO_VERSION, port);
     if (delay)

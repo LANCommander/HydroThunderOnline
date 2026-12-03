@@ -29,6 +29,18 @@
 
 #define RETRY_MS 500
 #define RETRIES 10
+#define RTT_SAMPLES 5 /* keepalive round trips kept (one per HTNET_KEEPALIVE_MS): their worst counts */
+
+/* Milliseconds, QueryPerformanceCounter: keepalive round trips (GetTickCount ticks in 15.6 ms). */
+static double clock_ms(void)
+{
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+    if (!freq.QuadPart)
+        QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
 
 enum { REQ_NONE, REQ_CREATE, REQ_CHALLENGE, REQ_JOIN, REQ_PROBE };
 
@@ -64,6 +76,7 @@ static struct {
     char name[HTNET_LOBBY_LEN];
     int max;
     int delay;
+    int auto_delay; /* AUTO: lobby_input_delay_for() scales `delay` with the race's size */
     int has_opts; /* the lobby sent game options (a server from before them doesn't) */
     HtGameOpts opts;
     char names[HTNET_MAX_UNITS][HTNET_NAME_LEN];
@@ -71,6 +84,12 @@ static struct {
     int ver;
     ULONGLONG last_ack, next_keepalive;
     unsigned ka_seq;
+    /* round trips of the keepalives (AUTO input delay): when each of the last 8 went, and the
+     * last RTT_SAMPLES measured */
+    unsigned ka_sent_seq[8];
+    double ka_sent_at[8];
+    double poll_at, prev_poll_at; /* this lobby_poll's start and the previous one's */
+    int rtt[RTT_SAMPLES], rtt_n, rtt_next;
 
     /* START GAME: the lobby's owner bumps the lobby's start number, every member follows it */
     int owner;         /* -1 = unknown (a server from before START GAME) */
@@ -313,7 +332,13 @@ static int open_socket(void)
         return 0;
     }
     WSAIoctl(g.sock, SIO_UDP_CONNRESET, &off, sizeof off, NULL, 0, &ret, NULL, NULL);
+    ht_sock_buffers(g.sock);
     return 1;
+}
+
+int lobby_wait(int ms)
+{
+    return g.sock != INVALID_SOCKET && ht_sock_wait(g.sock, ms);
 }
 
 static void send_text(const struct sockaddr_in *to, const char *text)
@@ -347,6 +372,11 @@ static int lan_server_start(void)
     g.server = lobby_server_open(LOBBY_LAN, g_settings.net.lan_port, HTNET_LAN_PORTS, 1, hy_log);
     if (!g.server)
         return 0;
+    /* Testing, like htmaster's --delay-ms / --jitter-ms / --loss-pct: impair the LAN relay. */
+    const char *d = getenv("HYDRO_RELAY_DELAY_MS"), *j = getenv("HYDRO_RELAY_JITTER_MS"),
+               *l = getenv("HYDRO_RELAY_LOSS_PCT");
+    if (d || j || l)
+        lobby_server_set_lag(g.server, d ? atoi(d) : 0, j ? atoi(j) : 0, l ? atoi(l) : 0);
     g.stop = 0;
     g.thread = CreateThread(NULL, 0, server_thread, NULL, 0, NULL);
     return lobby_server_port(g.server);
@@ -454,6 +484,8 @@ void lobby_create(int lan, const char *name, int max, const char *password, int 
     ht_info_set(info, sizeof info, "hostname", name);
     ht_info_set_int(info, sizeof info, "sv_maxclients", max);
     ht_info_set_int(info, sizeof info, "delay", lobby_delay_for(lan, delay));
+    if (!(delay >= 1 && delay <= 6))
+        ht_info_set_int(info, sizeof info, "auto", 1);
     ht_info_set(info, sizeof info, "verifier", verifier);
     ht_info_set_int(info, sizeof info, "protocol", HTNET_PROTOCOL);
     ht_info_set(info, sizeof info, "name", g_settings.net.player_name);
@@ -527,6 +559,7 @@ static void joined(const char *info)
     g.lobby_id = (uint32_t)ht_info_get_int(info, "lobby", 0);
     g.max = ht_info_get_int(info, "sv_maxclients", HTNET_MAX_UNITS);
     g.delay = ht_info_get_int(info, "delay", 1);
+    g.auto_delay = ht_info_get_int(info, "auto", 0) != 0;
     ht_info_get(info, "hostname", g.name, sizeof g.name);
     char opts[192];
     ht_info_get(info, "gopts", opts, sizeof opts);
@@ -546,10 +579,12 @@ static void joined(const char *info)
     g.members_seen = 0;
     g.last_ack = ht_now_ms();
     g.next_keepalive = g.last_ack + HTNET_KEEPALIVE_MS;
+    g.rtt_n = g.rtt_next = 0;
+    memset(g.ka_sent_seq, 0, sizeof g.ka_sent_seq);
     char m[64];
     snprintf(m, sizeof m, "In %s lobby %s as player %d", g.direct ? "DIRECT" : g.lan ? "LAN" : "NET", g.name,
              g.unit + 1);
-    hy_log("lobby: input delay %d frame%s", g.delay, g.delay == 1 ? "" : "s");
+    hy_log("lobby: input delay %d frame%s%s", g.delay, g.delay == 1 ? "" : "s", g.auto_delay ? " (AUTO)" : "");
     set_msg(m);
     chat_notice("You joined %s as player %d", g.name, g.unit + 1);
     hy_log("lobby: relay %s, token %08x", addr_str(&g.relay), g.token);
@@ -729,6 +764,18 @@ static void handle_oob(char *line, const char *info, const struct sockaddr_in *f
                                         : "That lobby is closed");
     } else if (!strcmp(cmd, "keepaliveAck") && argc >= 3 && g.state == LOBBY_IN) {
         g.last_ack = ht_now_ms();
+        unsigned seq = (unsigned)strtoul(argv[1], NULL, 10);
+        if (seq && g.ka_sent_seq[seq % 8] == seq) {
+            g.ka_sent_seq[seq % 8] = 0; /* a duplicate ack doesn't count twice */
+            /* The socket is read once a game frame, and every poll drains it: the answer wasn't
+             * there at the previous poll, so it came after it. Count to then, not to now, or every
+             * round trip gains up to a frame (and a loading screen's worth across one). */
+            double sent = g.ka_sent_at[seq % 8];
+            g.rtt[g.rtt_next] = g.prev_poll_at > sent ? (int)(g.prev_poll_at - sent + 0.5) : 0;
+            g.rtt_next = (g.rtt_next + 1) % RTT_SAMPLES;
+            if (g.rtt_n < RTT_SAMPLES)
+                g.rtt_n++;
+        }
         if (atoi(argv[2]) != g.ver) {
             char text[32];
             snprintf(text, sizeof text, "getmembers %08x", g.token);
@@ -782,6 +829,8 @@ void lobby_poll(void)
 {
     if (!g.init || g.sock == INVALID_SOCKET)
         return;
+    g.prev_poll_at = g.poll_at;
+    g.poll_at = clock_ms();
     for (;;) {
         uint8_t pkt[HTNET_MAX_DATAGRAM + 64];
         struct sockaddr_in from;
@@ -847,6 +896,8 @@ void lobby_poll(void)
             char info[64] = "", text[128];
             ht_info_set(info, sizeof info, "name", g_settings.net.player_name);
             snprintf(text, sizeof text, "keepalive %08x %u\n%s", g.token, ++g.ka_seq, info);
+            g.ka_sent_seq[g.ka_seq % 8] = g.ka_seq;
+            g.ka_sent_at[g.ka_seq % 8] = clock_ms();
             send_text(&g.relay, text);
             g.next_keepalive = now + HTNET_KEEPALIVE_MS;
         }
@@ -1042,6 +1093,55 @@ int lobby_max(void)
 int lobby_input_delay(void)
 {
     return g.delay < 1 ? 1 : g.delay;
+}
+
+int lobby_input_delay_auto(void)
+{
+    return g.auto_delay;
+}
+
+int lobby_rtt_ms(void)
+{
+    if (g.state != LOBBY_IN || !g.rtt_n)
+        return -1;
+    /* The worst sample but one (with 3 or more): a keepalive answered across one of the game's
+     * loading screens, which don't poll the socket, would otherwise set the whole race's delay. */
+    int worst = 0, second = 0;
+    char list[64] = "";
+    for (int i = 0; i < g.rtt_n; i++) {
+        int r = g.rtt[i];
+        if (r > worst)
+            second = worst, worst = r;
+        else if (r > second)
+            second = r;
+        snprintf(list + strlen(list), sizeof list - strlen(list), "%s%d", i ? " " : "", r);
+    }
+    int rtt = g.rtt_n >= 3 ? second : worst;
+    hy_log("lobby: round trip to the relay %d ms (samples %s)", rtt, list);
+    return rtt;
+}
+
+int lobby_auto_delay(int racers, int pair_ms, int floor)
+{
+    /* A delay of 1 is the original lockstep, which has no slack: a frame waits for the slowest
+     * member's packet (through a relay, two hops) and a lost one stalls everyone for 200-400 ms.
+     * That holds up for a few cabinets, not for a dozen PCs. Bigger races get more frames, and with
+     * them MSG_INPUT_BATCH's redundancy. Every member sees the same locked group and the same seeds,
+     * so all of them pick the same delay. */
+    int d = floor < 1 ? 1 : floor;
+    int want = racers <= 4 ? 1 : racers <= 8 ? 2 : 3;
+    if (pair_ms >= 0) {
+        /* Every member's round trip is known (it rides in the seeds), so the floor gives way to
+         * what the farthest pair needs. D frames give a packet D x 33 ms, less the frame's own work;
+         * the measured round trip is a lower bound, up to a frame short (lobby_rtt_ms). A quarter more
+         * plus 25 ms covers both: measured with 12 units through a relay, 0 ms gave D = 1 at full
+         * speed, and 67 ms (60-90 ms one way, 3% loss) needed D = 4 where 3 ran at 24 fps. */
+        int lat = (int)((pair_ms * 1.25 + 25.0) / (1000.0 / 30.0) + 0.999);
+        if (lat > want)
+            want = lat;
+        return want > 6 ? 6 : want;
+    }
+    return want > d ? want : d;
 }
 
 const HtGameOpts *lobby_game_opts(void)

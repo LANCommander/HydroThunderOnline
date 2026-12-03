@@ -75,10 +75,20 @@ int lobby_is_lan(void);
 int lobby_is_direct(void);
 int lobby_max(void);
 int lobby_input_delay(void); /* frames, fixed by the lobby's creator */
+/* Waits up to `ms` for a datagram on the lobby socket (the race's wait loop, instead of spinning). */
+int lobby_wait(int ms);
+int lobby_input_delay_auto(void); /* 1 if the creator picked AUTO (lobby_auto_delay scales it) */
+/* AUTO input delay for a race of `racers` units (the locked group, me included): at least 1 for 2-4
+ * racers, 2 for 5-8 and 3 for 9-16, and enough frames to cover `pair_ms` (the farthest two
+ * members, one way); with `pair_ms` -1 (unknown), at least `floor`. */
+int lobby_auto_delay(int racers, int pair_ms, int floor);
+/* My round trip to the relay in ms: the worst but one of the last RTT_SAMPLES keepalives, -1 = none yet. */
+int lobby_rtt_ms(void);
 /* In a lobby: the game options its creator set (they override the operator settings in RAM at
  * every gameinit, game/operator.c); NULL otherwise. */
 const HtGameOpts *lobby_game_opts(void);
-/* An INPUT DELAY setting (0 = auto) as frames for a new lobby: 1 on a LAN, 3 over the internet. */
+/* An INPUT DELAY setting (0 = auto) as frames for a new lobby: 1 on a LAN, 3 over the internet (the
+ * floor AUTO scales up from, see lobby_auto_delay). */
 int lobby_delay_for(int lan, int setting);
 /* The members' names by unit ("" = free); returns the unit mask. */
 unsigned lobby_members(char names[HTNET_MAX_UNITS][HTNET_NAME_LEN]);

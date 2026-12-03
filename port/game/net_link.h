@@ -61,6 +61,9 @@ typedef struct SeedData {
 #define Net_Link_SeedHeader (*(SeedHeader *)HY_VAR_Net_Link_SeedData)
 extern SeedData g_net_seed;
 
+/* statemgr_SetupLinkedRace: fixes the race's input delay once every member's seed is in. */
+void net_link_ResolveInputDelay(void);
+
 /* Units in the current race group (1 when racing alone). */
 uint32_t net_link_GetCurrentGroupSize(void);
 

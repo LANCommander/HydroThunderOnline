@@ -34,6 +34,27 @@ static inline int ht_sock_nonblock(SOCKET s)
 #include <stdio.h>
 #include <string.h>
 
+/* Game sockets carry bursts: a 16-unit race fans every unit's input out to 15 others each frame,
+ * and the relay forwards 16 x 15 of them. The OS defaults (8-64 KB) drop datagrams in a burst,
+ * and in lockstep a dropped input stalls the whole race, so ask for 1 MB each way. Best effort. */
+#define HT_SOCK_BUFFER (1 << 20)
+static inline void ht_sock_buffers(SOCKET s)
+{
+    int n = HT_SOCK_BUFFER;
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&n, sizeof n);
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&n, sizeof n);
+}
+
+/* Waits up to `ms` for `s` to have a datagram; 1 if it has. */
+static inline int ht_sock_wait(SOCKET s, int ms)
+{
+    fd_set rd;
+    FD_ZERO(&rd);
+    FD_SET(s, &rd);
+    struct timeval tv = {ms / 1000, (ms % 1000) * 1000};
+    return select((int)s + 1, &rd, NULL, NULL, &tv) > 0;
+}
+
 /* Dotted-quad IPv4 text. (Not inet_ntop / inet_pton: Winsock has them only from Vista.) */
 static inline const char *ht_ip4_str(struct in_addr a, char *buf, size_t cap)
 {

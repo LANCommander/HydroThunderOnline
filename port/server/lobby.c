@@ -54,6 +54,7 @@ typedef struct Lobby {
     char name[HTNET_LOBBY_LEN];
     int max;
     int delay;         /* input delay (frames) every member's race uses */
+    int auto_delay;    /* the creator picked AUTO: passed on to members (game/net_link.c, SEED_AUTO) */
     char verifier[65]; /* "" = no password */
     char gopts[192];   /* game options every member races with (ht_gameopts_encode), passed on as is */
     uint32_t ver;      /* bumped on every membership change */
@@ -89,6 +90,11 @@ struct LobbyServer {
     Delayed *q;
     int qhead, qcount;
     int delay_ms;
+    int jitter_ms;      /* testing: up to this much more delay per packet (order kept) */
+    int loss_pct;       /* testing: drop this share of relayed game packets */
+    uint64_t last_due;  /* the latest queued packet's due time, so jitter never reorders */
+    uint32_t lag_rng;
+    uint32_t dropped;
 };
 
 #define LOG(...)                                                                                       \
@@ -122,6 +128,20 @@ static void send_text(LobbyServer *s, const struct sockaddr_in *to, const char *
 {
     uint8_t pkt[HTNET_MAX_DATAGRAM];
     send_raw(s, to, pkt, ht_oob_build(pkt, sizeof pkt, text));
+}
+
+static void relay_send(LobbyServer *s, const struct sockaddr_in *to, const uint8_t *pkt, int len);
+
+/* A keepaliveAck goes through the simulated lag like game traffic, so the round trip the
+ * members measure (and set AUTO input delay by) sees it too. */
+static void send_text_lagged(LobbyServer *s, const struct sockaddr_in *to, const char *text)
+{
+    uint8_t pkt[HTNET_MAX_DATAGRAM];
+    int n = ht_oob_build(pkt, sizeof pkt, text);
+    if (s->delay_ms || s->jitter_ms || s->loss_pct)
+        relay_send(s, to, pkt, n);
+    else
+        send_raw(s, to, pkt, n);
 }
 
 /* ---------------------------------------------------------------- lobbies */
@@ -166,6 +186,8 @@ static void lobby_info(const Lobby *l, char *out, size_t cap)
     ht_info_set_int(out, cap, "sv_maxclients", l->max);
     ht_info_set_int(out, cap, "g_needpass", l->verifier[0] != 0);
     ht_info_set_int(out, cap, "delay", l->delay);
+    if (l->auto_delay)
+        ht_info_set_int(out, cap, "auto", 1);
     char id[16];
     snprintf(id, sizeof id, "%u", l->id);
     ht_info_set(out, cap, "lobby", id);
@@ -312,6 +334,8 @@ static void reply_joined(LobbyServer *s, const struct sockaddr_in *to, const cha
     ht_info_set(info, sizeof info, "hostname", l->name);
     ht_info_set_int(info, sizeof info, "sv_maxclients", l->max);
     ht_info_set_int(info, sizeof info, "delay", l->delay);
+    if (l->auto_delay)
+        ht_info_set_int(info, sizeof info, "auto", 1);
     if (l->gopts[0])
         ht_info_set(info, sizeof info, "gopts", l->gopts);
     snprintf(text, sizeof text, "%s %s\n%s", cmd, nonce, info);
@@ -386,6 +410,7 @@ static void cmd_create(LobbyServer *s, const struct sockaddr_in *from, const cha
     l->max = l->max < 2 ? 2 : l->max > HTNET_MAX_UNITS ? HTNET_MAX_UNITS : l->max;
     l->delay = ht_info_get_int(info, "delay", 1);
     l->delay = l->delay < 1 ? 1 : l->delay > 6 ? 6 : l->delay;
+    l->auto_delay = ht_info_get_int(info, "auto", 0) != 0;
     ht_info_get(info, "verifier", l->verifier, sizeof l->verifier);
     ht_info_get(info, "gopts", l->gopts, sizeof l->gopts);
     ht_sanitize(l->gopts);
@@ -575,7 +600,7 @@ static void handle_oob(LobbyServer *s, const struct sockaddr_in *from, char *lin
         m->last = ht_now_ms();
         if (!strcmp(cmd, "keepalive")) {
             snprintf(text, sizeof text, "keepaliveAck %s %u %u", argc >= 3 ? argv[2] : "0", l->ver, l->chat_id);
-            send_text(s, from, text);
+            send_text_lagged(s, from, text);
             /* a member renamed itself (the name rides on every keepalive, so a lost one heals) */
             char name[HTNET_NAME_LEN];
             if (ht_info_get(info, "name", name, sizeof name) && name[0] && strcmp(name, m->name)) {
@@ -617,16 +642,32 @@ static void handle_oob(LobbyServer *s, const struct sockaddr_in *from, char *lin
 
 /* ---------------------------------------------------------------- relay */
 
+static uint32_t lag_random(LobbyServer *s)
+{
+    s->lag_rng = s->lag_rng * 1664525u + 1013904223u;
+    return s->lag_rng >> 8;
+}
+
 static void relay_send(LobbyServer *s, const struct sockaddr_in *to, const uint8_t *pkt, int len)
 {
-    if (!s->delay_ms || !s->q) {
+    if (s->loss_pct && lag_random(s) % 1000u < (uint32_t)s->loss_pct * 10u) {
+        s->dropped++;
+        return;
+    }
+    if (!(s->delay_ms || s->jitter_ms) || !s->q) {
         send_raw(s, to, pkt, len);
         return;
     }
     if (s->qcount == QUEUE_CAP)
         return; /* dropped, like a congested link */
     Delayed *d = &s->q[(s->qhead + s->qcount++) % QUEUE_CAP];
-    d->due = ht_now_ms() + (uint64_t)s->delay_ms;
+    uint64_t due = ht_now_ms() + (uint64_t)s->delay_ms;
+    if (s->jitter_ms)
+        due += lag_random(s) % (uint32_t)(s->jitter_ms + 1);
+    if (due < s->last_due)
+        due = s->last_due; /* a link delays, it doesn't reorder */
+    s->last_due = due;
+    d->due = due;
     d->to = *to;
     d->len = len;
     memcpy(d->data, pkt, (size_t)len);
@@ -726,6 +767,7 @@ LobbyServer *lobby_server_open(int mode, int port, int tries, int max_lobbies, L
         return NULL;
     }
     ht_sock_nonblock(s->sock);
+    ht_sock_buffers(s->sock);
 #ifdef _WIN32
     BOOL off = FALSE;
     DWORD ret;
@@ -745,6 +787,23 @@ void lobby_server_set_delay(LobbyServer *s, int ms)
     s->delay_ms = ms > 0 ? ms : 0;
     if (s->delay_ms && !s->q)
         s->q = calloc(QUEUE_CAP, sizeof *s->q);
+}
+
+void lobby_server_set_lag(LobbyServer *s, int delay_ms, int jitter_ms, int loss_pct)
+{
+    lobby_server_set_delay(s, delay_ms);
+    s->jitter_ms = jitter_ms > 0 ? jitter_ms : 0;
+    s->loss_pct = loss_pct < 0 ? 0 : loss_pct > 100 ? 100 : loss_pct;
+    s->lag_rng = ht_random32();
+    if (s->jitter_ms && !s->q)
+        s->q = calloc(QUEUE_CAP, sizeof *s->q);
+    if (s->delay_ms || s->jitter_ms || s->loss_pct)
+        LOG("lobby server: simulated lag %d ms + 0-%d ms jitter, %d%% loss", s->delay_ms, s->jitter_ms, s->loss_pct);
+}
+
+uint32_t lobby_server_dropped(const LobbyServer *s)
+{
+    return s ? s->dropped : 0;
 }
 
 void lobby_server_set_verbose(LobbyServer *s, int on)

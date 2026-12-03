@@ -103,12 +103,16 @@ typedef struct Controls {
     uint8_t raw[0x1c];
 } Controls;
 
-typedef struct InputPkt { /* 0x48, type 20 */
+typedef struct InputPkt { /* 0x48 in the original (0x4c here), type 20 */
     PktHeader h;
     uint32_t frame;
     Controls next; /* the controls for the next frame */
     Controls cur;  /* the ones used this frame */
     uint32_t iters;
+    /* Port-only, appended (older builds ignore the extra bytes): the previous packet's iters + 1, 0 if
+     * none. A unit that lost frame f's packet takes f's controls from f+1's `cur`; without f's iters
+     * it could run a different number of sim steps for frame f than the others, a desync. */
+    uint32_t prev_iters;
 } InputPkt;
 
 typedef struct SeedPkt { /* 0xa8, type 19 */
@@ -314,6 +318,33 @@ static struct {
     uint32_t resend_timer;          /* 0x579d50 */
 } nl;
 
+/* Port-only link robustness (docs/network.md, "Lossy links"). */
+#define HEARTBEAT_TICKS 59     /* the original's 499: two lost heartbeats were enough for a 1300-tick timeout */
+#define PRERACE_RESEND_TICKS 15 /* seed and READY while waiting for the group's (the original: 75 and 300) */
+#define ANSWER_TICKS 15         /* the least time between answers to one straggler */
+#define START_GRACE_FRAMES 90   /* race frames a missing unit gets the long timeout */
+#define START_GRACE_TICKS 600u  /* 10 s instead of 0x5d: units enter the race up to a lost READY apart */
+#define RACE_TIMEOUT_TICKS 0x5du /* the original's wait for a frame's input before dropping the unit */
+/* "Still waiting" marks, so only a waiting unit's resends are answered (answers aren't): a READY's
+ * d (unused by the original) and the top bit of a seed's free_races, whose bits 16-27 carry the
+ * sender's round trip to the relay (ms + 1). The original reads only free_races' low byte. */
+#define WAIT_MARK 0x54494157u /* "WAIT" */
+#define SEED_WAITING 0x80000000u
+/* Bit 30: the sender runs AUTO input delay. AUTO applies only if every member's seed says so; with an
+ * older build in the race (no bit), everyone falls back to the delay that build uses. */
+#define SEED_AUTO 0x40000000u
+#define SEED_RTT_SHIFT 16
+#define SEED_RTT_MASK 0xfffu
+static struct {
+    uint32_t prerace_next;          /* tick of the next pre-race resend */
+    uint32_t answered[NET_UNITS];   /* tick of the last answer to a straggler */
+    uint16_t rtt_code[NET_UNITS];   /* round trip to the relay from each unit's seed: ms + 1, 0 = unknown */
+    uint16_t auto_mask;             /* units whose seed has SEED_AUTO */
+} px;
+
+int __cdecl hle_net_rtt_ms(void);     /* host/hle_net.c: round trip to the relay, -1 = unknown */
+int __cdecl hle_net_auto_delay(void); /* host/hle_net.c: 1 if this unit's delay setting is AUTO */
+
 /* The original's memset(0x579cfc, 0, 0x2c): up .. last_heard. */
 static void nl_clear_state(void)
 {
@@ -347,6 +378,7 @@ static void net_link_DropUnit(uint32_t unit);
 int net_link_ModuleInit(void)
 {
     nl_clear_state();
+    memset(&px, 0, sizeof px);
     uint8_t unit = (uint8_t)OperatorSettings[0];
     nl.my_mask = (uint16_t)(1u << (unit & 0x1f));
     nl.group_mask = nl.my_mask;
@@ -473,6 +505,16 @@ static int send_to_group(const void *pkt, int len)
     return net_comm_TransmitMessage(SEND_UNIT, nl.dest, pkt, len);
 }
 
+/* My seed to the group, marked as still collecting the others' (they answer that) or not. */
+static int send_seed(int waiting)
+{
+    if (waiting)
+        nl.seed.free_races |= SEED_WAITING;
+    else
+        nl.seed.free_races &= ~SEED_WAITING;
+    return send_to_group(&nl.seed, sizeof nl.seed);
+}
+
 int net_link_SendGameSeed(void)
 {
     uint32_t me = nl.my_unit;
@@ -504,7 +546,17 @@ int net_link_SendGameSeed(void)
         nl.seed.rabbit_f2 = s->u_rabbit_f2[me];
         nl.seed.rabbit_f3 = s->u_rabbit_f3[me];
         nl.seed.rabbit_b1 = s->u_rabbit_b1[me];
-        nl.seed.free_races = s->u_free_races[me];
+        /* Port-only: the upper half of free_races (the receivers take only its low byte) carries my
+         * round trip to the relay, so every member resolves AUTO input delay from the same numbers. */
+        int rtt = hle_net_rtt_ms();
+        px.rtt_code[me] = (uint16_t)(rtt < 0 ? 0 : (rtt > 4094 ? 4094 : rtt) + 1);
+        nl.seed.free_races = s->u_free_races[me] | (uint32_t)px.rtt_code[me] << SEED_RTT_SHIFT;
+        if (hle_net_auto_delay()) {
+            nl.seed.free_races |= SEED_AUTO;
+            px.auto_mask |= nl.my_mask;
+        } else {
+            px.auto_mask &= (uint16_t)~nl.my_mask;
+        }
         nl.seed.rabbit_b3 = s->u_rabbit_b3[me];
         nl.frame = 0;
         nl.input_mask = 0;
@@ -514,7 +566,7 @@ int net_link_SendGameSeed(void)
         resolve_dest();
         if (nl.dest == DEST_NONE)
             return 1;
-        result = send_to_group(&nl.seed, sizeof nl.seed);
+        result = send_seed(Net_Link_SeedHeader.seed_count < nl.group_size);
     }
     return result;
 }
@@ -568,6 +620,7 @@ int net_link_SendGenericMsg(uint16_t type, int mode, uint32_t dest)
         break;
     case MSG_READY:
         nl.gen.a = nl.my_mask;
+        nl.gen.d = Statemgr_nState == ST_PRERACE && Net_Link_SeedHeader.ready_count < nl.group_size ? WAIT_MARK : 0;
         if (nl.dest == DEST_ALL) {
             mode = SEND_MULTICAST;
             dest = 0;
@@ -597,11 +650,35 @@ static void send_error(uint16_t code, uint32_t unit)
     net_comm_TransmitMessage(SEND_ALL, 0, &nl.gen, sizeof nl.gen);
 }
 
-/* Heartbeat every 500 ticks; drop units not heard from in 1300. */
+/* 1 at most every ANSWER_TICKS per unit: answers to a straggler's resends, which come as often. */
+static int answer_due(uint32_t unit)
+{
+    if (px.answered[unit] && nl.now - px.answered[unit] < ANSWER_TICKS)
+        return 0;
+    px.answered[unit] = nl.now ? nl.now : 1;
+    return 1;
+}
+
+/* Port-only: while pre-race waits for the group's seeds or READYs, resend mine every
+ * PRERACE_RESEND_TICKS (statemgr's own resends are every 75 and 300 ticks). Only what statemgr has
+ * already sent once: the seed's first send also fixes its contents. */
+static void prerace_resend(void)
+{
+    if (Statemgr_nState != ST_PRERACE || nl.group_size < 2 || nl.now < px.prerace_next)
+        return;
+    px.prerace_next = nl.now + PRERACE_RESEND_TICKS;
+    const SeedHeader *h = &Net_Link_SeedHeader;
+    if ((h->seed_mask & nl.my_mask) && h->seed_count < nl.group_size)
+        send_seed(1);
+    if ((h->ready_mask & nl.my_mask) && h->ready_count < nl.group_size)
+        net_link_SendGenericMsg(MSG_READY, SEND_ALL, 0);
+}
+
+/* Heartbeat every 60 ticks (the original: 500); drop units not heard from in 1300. */
 static void heartbeat_and_timeouts(void)
 {
     nl.now = timer_ElapsedTicks(nl.timer);
-    if (nl.now - nl.last_heartbeat > 499) {
+    if (nl.now - nl.last_heartbeat > HEARTBEAT_TICKS) {
         net_link_SendGenericMsg(MSG_HEARTBEAT, SEND_ALL, 0);
         nl.last_heartbeat = nl.now;
     }
@@ -662,7 +739,46 @@ typedef struct InputBatchPkt {
 } InputBatchPkt;
 #pragma pack(pop)
 
-int __cdecl hle_net_input_delay(void); /* host/hle_net.c */
+int __cdecl hle_net_input_delay(int racers, int pair_ms, int all_auto); /* host/hle_net.c */
+void __cdecl hle_net_wait(int ms);           /* host/hle_net.c: sleep until a datagram or `ms` */
+double __cdecl hle_net_clock_ms(void);       /* host/hle_net.c */
+
+/* Port-only: how a linked race runs. Every 300 race frames (10 s at full speed) the log gets the
+ * frame rate and how long the unit waited for its peers' input: in total, the longest single wait,
+ * and the waits over 100 ms (stalls a player notices). */
+static struct {
+    double t0, waited, longest;
+    uint32_t frames, stalls;
+} rs;
+
+static void race_stats_wait(double ms)
+{
+    rs.waited += ms;
+    if (ms > rs.longest)
+        rs.longest = ms;
+    if (ms > 100.0)
+        rs.stalls++;
+}
+
+static void race_stats_frame(uint32_t delay)
+{
+    double now = hle_net_clock_ms();
+    if (nl.frame <= 1 || !rs.t0) {
+        memset(&rs, 0, sizeof rs);
+        rs.t0 = now;
+        return;
+    }
+    if (++rs.frames < 300)
+        return;
+    double secs = (now - rs.t0) / 1000.0;
+    uint32_t racers = 0;
+    for (uint32_t u = 0; u < NET_UNITS; u++)
+        racers += (nl.group_mask >> u) & 1;
+    hy_log("net: race frame %u, %u racers, delay %u: %.1f fps, waited %.0f%% (longest %.0f ms, %u over 100 ms)",
+           nl.frame, racers, delay, rs.frames / secs, rs.waited / (now - rs.t0) * 100.0, rs.longest, rs.stalls);
+    memset(&rs, 0, sizeof rs);
+    rs.t0 = now;
+}
 
 static struct {
     uint32_t delay;
@@ -672,9 +788,36 @@ static struct {
     InputBatchPkt out;
 } dl = {1};
 
+/* The one-way time between the two farthest members, through the relay: half the sum of the two
+ * largest round trips to it. -1 if a member's is unknown. */
+static int worst_pair_ms(void)
+{
+    int r1 = 0, r2 = 0;
+    for (uint32_t u = 0; u < NET_UNITS; u++) {
+        if (!(nl.group_mask & (1u << u)))
+            continue;
+        if (!px.rtt_code[u])
+            return -1;
+        int r = px.rtt_code[u] - 1;
+        if (r > r1)
+            r2 = r1, r1 = r;
+        else if (r > r2)
+            r2 = r;
+    }
+    return (r1 + r2) / 2;
+}
+
 static void delay_start_race(void)
 {
-    int d = hle_net_input_delay();
+    /* The group is locked before the seed goes out, so every member counts the same racers; at the
+     * race setup (net_link_ResolveInputDelay) every member also has the same seeds. */
+    int racers = 0;
+    for (uint32_t u = 0; u < NET_UNITS; u++)
+        racers += (nl.group_mask >> u) & 1;
+    int seeds_in = Net_Link_SeedHeader.seed_count == nl.group_size;
+    int pair = seeds_in ? worst_pair_ms() : -1;
+    int all_auto = !seeds_in ? -1 : !(nl.group_mask & ~px.auto_mask); /* -1: not known yet */
+    int d = hle_net_input_delay(racers, pair, all_auto);
     dl.delay = d < 1 ? 1 : d > 6 ? 6 : (uint32_t)d;
     memset(dl.tag, 0xff, sizeof dl.tag);
     memset(dl.ctl, 0, sizeof dl.ctl);
@@ -720,6 +863,7 @@ static uint32_t delay_wait_and_apply(void)
 {
     uint32_t f = nl.frame, slot = f % RING;
     uint32_t resends = 0, next_resend = nl.my_unit + 12u;
+    double wait_t0 = hle_net_clock_ms();
     timer_Update();
     timer_ResetTime(nl.resend_timer, 0);
     while (delay_missing(f)) {
@@ -729,12 +873,13 @@ static uint32_t delay_wait_and_apply(void)
         timer_Update();
         heartbeat_and_timeouts();
         uint32_t t = timer_ElapsedTicks(nl.resend_timer);
-        if (resends < 7 && next_resend <= t) {
+        int grace = f <= START_GRACE_FRAMES; /* units enter the race up to a lost READY apart */
+        if ((resends < 7 || grace) && next_resend <= t) {
             resends++;
             next_resend += 12;
             if (dl.out.count)
                 send_to_group(&dl.out, sizeof dl.out);
-        } else if (t > 0x5d) {
+        } else if (t > (grace ? START_GRACE_TICKS : RACE_TIMEOUT_TICKS)) {
             uint32_t missing = delay_missing(f);
             for (uint32_t u = 0; u < NET_UNITS; u++)
                 if (missing & (1u << u)) {
@@ -742,7 +887,10 @@ static uint32_t delay_wait_and_apply(void)
                     net_link_DropUnit(u);
                 }
         }
+        if (delay_missing(f))
+            hle_net_wait(2);
     }
+    race_stats_wait(hle_net_clock_ms() - wait_t0);
     uint32_t iters = delay_have(nl.my_unit, f) ? dl.iters[nl.my_unit][slot] : 1;
     for (uint32_t u = 0; u < NET_UNITS; u++)
         if (u != nl.my_unit && (nl.group_mask & (1u << u)) && delay_have(u, f)) {
@@ -751,6 +899,15 @@ static uint32_t delay_wait_and_apply(void)
                 iters = dl.iters[u][slot];
         }
     return iters;
+}
+
+/* statemgr_SetupLinkedRace, once every member's seed is in: the input delay again, now with
+ * every member's round trip (which an AUTO lobby scales it by). Nothing of the race has been
+ * sent yet: that waits for every member's READY, which comes after its setup. */
+void net_link_ResolveInputDelay(void)
+{
+    if (nl.group_size > 1)
+        delay_start_race();
 }
 
 /* End of frame f-1 (nl.frame is f now): what was just sampled applies to frame f+D-1. */
@@ -785,6 +942,7 @@ uint32_t net_link_PreWorkReceive(uint32_t iters)
         net_comm_ProcessMsgsInBufferPool();
         log_group_state();
         heartbeat_and_timeouts();
+        prerace_resend();
         if (Statemgr_nState == ST_RACE && dl.delay > 1) {
             nl.work_iters = delay_wait_and_apply();
             nl.input_mask = 0;
@@ -793,6 +951,7 @@ uint32_t net_link_PreWorkReceive(uint32_t iters)
         }
         if (Statemgr_nState == ST_RACE) {
             uint32_t resends = 0, next_resend = nl.my_unit + 12u;
+            double wait_t0 = hle_net_clock_ms();
             timer_Update();
             timer_ResetTime(nl.resend_timer, 0);
             while (nl.input_mask != nl.group_mask) {
@@ -802,11 +961,12 @@ uint32_t net_link_PreWorkReceive(uint32_t iters)
                 timer_Update();
                 heartbeat_and_timeouts();
                 uint32_t t = timer_ElapsedTicks(nl.resend_timer);
-                if (resends < 7 && next_resend <= t) {
+                int grace = nl.frame <= START_GRACE_FRAMES;
+                if ((resends < 7 || grace) && next_resend <= t) {
                     resends++;
                     next_resend += 12;
                     send_to_group(&nl.input, sizeof nl.input);
-                } else if (t > 0x5d && nl.input_mask != nl.group_mask) {
+                } else if (t > (grace ? START_GRACE_TICKS : RACE_TIMEOUT_TICKS) && nl.input_mask != nl.group_mask) {
                     for (uint32_t u = 0; u < NET_UNITS; u++) {
                         uint32_t bit = 1u << u;
                         if (u != nl.my_unit && (bit & nl.group_mask) && !(nl.input_mask & bit)) {
@@ -815,7 +975,10 @@ uint32_t net_link_PreWorkReceive(uint32_t iters)
                         }
                     }
                 }
+                if (nl.input_mask != nl.group_mask)
+                    hle_net_wait(2);
             }
+            race_stats_wait(hle_net_clock_ms() - wait_t0);
             nl.input_mask = 0;
         }
     }
@@ -859,7 +1022,11 @@ void net_link_PostWorkSend(void)
     if (Statemgr_nState != ST_RACE)
         return;
     nl.frame++;
+    if (nl.frame == 1)
+        hy_log("net: race frame 1 at clock %.0f ms", hle_net_clock_ms());
     sync_check();
+    if (nl.up && nl.group_size > 1)
+        race_stats_frame(dl.delay);
     nl.input_mask |= nl.my_mask;
     if (dl.delay > 1) {
         delay_send();
@@ -870,6 +1037,7 @@ void net_link_PostWorkSend(void)
     nl.input.frame = nl.frame;
     controls_CopyCachedControls(&nl.input.next);
     controls_CopyControlStruct(&nl.input.cur, PLAYER_CONTROLS(Player_nHuman));
+    nl.input.prev_iters = nl.frame > 1 ? nl.input.iters + 1 : 0;
     nl.input.iters = nl.iters_in;
     send_to_group(&nl.input, sizeof nl.input);
 }
@@ -1026,6 +1194,8 @@ static void net_link_DropUnit(uint32_t unit)
     uint32_t bit = 1u << unit;
     if (!(nl.online_mask & bit))
         return;
+    hy_log("net: dropping unit %u (state %d, race frame %u%s)", unit + 1, (int)Statemgr_nState, nl.frame,
+           (nl.group_mask & bit) ? ", in my race group" : "");
     if (nl.group_mask & bit) {
         nl.group_mask &= (uint16_t)~bit;
         nl.group_size--;
@@ -1250,6 +1420,16 @@ static int __cdecl net_link_HandlePacket(void *pkt, int len)
             nl.last_heard[src] = nl.now;
             return 1;
         }
+        /* Port-only: a member still sending READY is still waiting, maybe for mine. The original
+         * resends it every 5 s and not at all once racing, so one lost READY held a unit back
+         * long enough for the others to drop it. */
+        if (known && (nl.group_mask & bit) && g->d == WAIT_MARK &&
+            ((state == ST_PRERACE && (Net_Link_SeedHeader.ready_mask & nl.my_mask)) ||
+             (state == ST_RACE && nl.frame < 600)) &&
+            answer_due(src)) {
+            net_link_SendGenericMsg(MSG_READY, SEND_ALL, 0);
+            return 1;
+        }
         break;
     case MSG_HEARTBEAT:
         nl.last_heard[src] = nl.now;
@@ -1279,6 +1459,8 @@ static int __cdecl net_link_HandlePacket(void *pkt, int len)
         case 2: /* a_hi timed out */
         case 3: /* a_hi's race input is missing */
             if (nl.heard_from[src] && (nl.online_mask & bit)) {
+                hy_log("net: unit %u reports unit %u %s", src + 1, g->a_hi + 1u,
+                       g->a_lo == 2 ? "timed out" : "missing race input");
                 if (g->a_hi == me) { /* it's me they lost: drop everyone else */
                     for (uint32_t u = 0; u < NET_UNITS; u++)
                         if (u != me && nl.heard_from[u] && (nl.online_mask & (1u << u)))
@@ -1322,7 +1504,20 @@ static int __cdecl net_link_HandlePacket(void *pkt, int len)
             s->u_rabbit_f2[src] = p->rabbit_f2;
             s->u_rabbit_f3[src] = p->rabbit_f3;
             s->u_free_races[src] = (uint8_t)p->free_races;
+            px.rtt_code[src] = (uint16_t)(p->free_races >> SEED_RTT_SHIFT & SEED_RTT_MASK);
+            if (p->free_races & SEED_AUTO)
+                px.auto_mask |= (uint16_t)bit;
+            else
+                px.auto_mask &= (uint16_t)~bit;
             nl.last_heard[src] = nl.now;
+            return 1;
+        }
+        /* Port-only: a member still sending its seed is still collecting seeds, maybe mine, which
+         * the original sends only until it has everyone's. */
+        if (known && (nl.group_mask & bit) && (((const SeedPkt *)pkt)->free_races & SEED_WAITING) &&
+            (state == ST_PRERACE || (state == ST_RACE && nl.frame < 600)) &&
+            (Net_Link_SeedHeader.seed_mask & nl.my_mask) && answer_due(src)) {
+            send_seed(0);
             return 1;
         }
         break;
@@ -1349,6 +1544,8 @@ static int __cdecl net_link_HandlePacket(void *pkt, int len)
                 if (!(bit & nl.input_mask)) {
                     nl.input_mask |= bit;
                     controls_CopyControlStruct(PLAYER_CONTROLS(src), &p->cur);
+                    if (len >= (int)sizeof *p && p->prev_iters && nl.work_iters < p->prev_iters - 1)
+                        nl.work_iters = p->prev_iters - 1;
                 }
                 return 0;
             }

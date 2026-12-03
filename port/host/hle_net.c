@@ -423,6 +423,7 @@ static int __cdecl my_netdriver_Init(RecvCallback cb, NetAddr *local, NetAddr *m
     BOOL off = FALSE;
     DWORD ret;
     WSAIoctl(g_net.sock, SIO_UDP_CONNRESET, &off, sizeof off, NULL, 0, &ret, NULL, NULL);
+    ht_sock_buffers(g_net.sock);
 
     if (g_settings.net.lan_broadcast)
         fanout_add_lan();
@@ -513,13 +514,59 @@ static int __cdecl my_netdriver_Recieve(void)
     }
 }
 
-/* The race's input delay in frames (game/net_link.c, "input delay"): the lobby's, or without a
- * lobby [Network] input_delay. Every unit of a race must use the same. */
-int __cdecl hle_net_input_delay(void)
+/* A monotonic clock in ms (QueryPerformanceCounter), for game/net_link.c's race stats. */
+double __cdecl hle_net_clock_ms(void)
 {
-    int d = lobby_active(NULL) ? lobby_input_delay() : g_settings.net.input_delay;
-    if (g_net.log || d > 1)
-        hy_log("net: input delay %d frame%s", d, d == 1 ? "" : "s");
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+    if (!freq.QuadPart)
+        QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
+
+/* game/net_link.c's race wait: sleeps until a datagram arrives or `ms` passes, so a unit waiting
+ * on a peer's input doesn't spin a core (on the hosting PC that core also runs the LAN relay). */
+void __cdecl hle_net_wait(int ms)
+{
+    if (!g_net.up)
+        return;
+    if (g_net.relay)
+        lobby_wait(ms);
+    else if (g_net.sock != INVALID_SOCKET)
+        ht_sock_wait(g_net.sock, ms);
+}
+
+/* My round trip to the lobby's relay in ms (the worst of the last few keepalives), -1 if unknown
+ * or not in a lobby. It goes out in my seed (game/net_link.c). */
+int __cdecl hle_net_rtt_ms(void)
+{
+    return lobby_active(NULL) ? lobby_rtt_ms() : -1;
+}
+
+/* 1 if this unit runs AUTO input delay: a lobby whose creator picked AUTO (the default), or
+ * without a lobby [Network] input_delay = 0 (the default). It goes out in my seed. */
+int __cdecl hle_net_auto_delay(void)
+{
+    return lobby_active(NULL) ? lobby_input_delay_auto() : g_settings.net.input_delay == 0;
+}
+
+/* The race's input delay in frames (game/net_link.c, "input delay") for a group of `racers` whose
+ * farthest pair is `pair_ms` apart one way (-1 = unknown). `all_auto`: every member's seed says it
+ * runs AUTO (-1: the seeds aren't all in yet; the race setup asks again); then AUTO (the lobby's delay as the floor; 1 without a lobby). Otherwise the fixed
+ * delay an older build would use: the lobby's, or [Network] input_delay (AUTO counts as 1, an
+ * older build's default). Every unit of a race must use the same, and from the same seeds they do. */
+int __cdecl hle_net_input_delay(int racers, int pair_ms, int all_auto)
+{
+    int in_lobby = lobby_active(NULL);
+    int fixed = in_lobby ? lobby_input_delay() : g_settings.net.input_delay ? g_settings.net.input_delay : 1;
+    int d = all_auto > 0 ? lobby_auto_delay(racers, pair_ms, fixed) : fixed;
+    if (all_auto >= 0 && (g_net.log || d > 1 || (!all_auto && hle_net_auto_delay())))
+        hy_log("net: input delay %d frame%s (%d racer%s, worst pair %d ms one way, %s)", d, d == 1 ? "" : "s",
+               racers, racers == 1 ? "" : "s", pair_ms,
+               all_auto               ? "AUTO"
+               : hle_net_auto_delay() ? "fixed: a racer's build doesn't do AUTO"
+                                      : "fixed");
     return d;
 }
 

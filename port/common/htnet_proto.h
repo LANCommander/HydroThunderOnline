@@ -16,14 +16,16 @@
  *   getserversInfo <proto> <challenge>     -> getserversInfoResponse <challenge> <page> <last>\n, then
  *                                             one infostring per line (pages of <= 1400 bytes)
  *   createLobby <nonce>\n\hostname\..\sv_maxclients\2-16\delay\1-6\verifier\<hex or empty>
- *                         \protocol\N\name\<player>\gopts\<game options>
+ *                         \protocol\N\name\<player>\gopts\<game options>[\auto\1]
  *                                          -> createResponse <nonce>\n\lobby\id\unit\0\token\<hex>
- *                                             \hostname\..\sv_maxclients\..\delay\..\gopts\..
+ *                                             \hostname\..\sv_maxclients\..\delay\..[\auto\1]\gopts\..
+ *                                             (auto: INPUT DELAY AUTO, delay is the floor members scale
+ *                                             up from; AUTO races only if every racer's seed says so)
  *                                             or joinRejected <nonce> <reason>
  *   join <lobby> <nonce>                   -> challengeResponse <nonce> <salt>
  *   join <lobby> <nonce> <proof>\n\name\..\protocol\N
  *                                          -> joinResponse <nonce>\n\lobby\..\unit\..\token\..\hostname\..
- *                                             \sv_maxclients\..\delay\..\gopts\..
+ *                                             \sv_maxclients\..\delay\..[\auto\1]\gopts\..
  *                                             (gopts: ht_gameopts_encode; the server passes it on as is)
  *                                             or joinRejected <nonce> <full|password|protocol|closed>
  *   keepalive <token> <seq>[\n\name\..]    -> keepaliveAck <seq> <members version> <chat id>, or kicked <token>

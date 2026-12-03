@@ -20,4 +20,8 @@ void lobby_server_poll(LobbyServer *s, int timeout_ms);
 void lobby_server_close(LobbyServer *s);
 /* Testing: hold every relayed game packet this long (simulated internet latency). */
 void lobby_server_set_delay(LobbyServer *s, int ms);
+/* Testing: the delay, plus 0..jitter_ms more per packet (never reordered), and loss_pct% of relayed
+ * game packets dropped. */
+void lobby_server_set_lag(LobbyServer *s, int delay_ms, int jitter_ms, int loss_pct);
+uint32_t lobby_server_dropped(const LobbyServer *s); /* game packets the simulated loss dropped */
 void lobby_server_set_verbose(LobbyServer *s, int on);

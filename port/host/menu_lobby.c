@@ -455,13 +455,16 @@ static void room_paint_players(void)
         vtext_set_string(4 + col * 30, row, !here ? C_DARK : u == self ? C_YELLOW : C_WHITE, 0, line);
     }
     const HtGameOpts *o = lobby_game_opts();
-    char line[64];
-    if (o)
-        snprintf(line, sizeof line, "FREE PLAY %s  ALL BOATS %s  ALL TRACKS %s  DELAY %d",
-                 o->freeplay ? "ON" : "OFF", o->allboats ? "ON" : "OFF", o->alltracks ? "ON" : "OFF",
-                 lobby_input_delay());
+    char line[64], delay[16];
+    if (lobby_input_delay_auto())
+        snprintf(delay, sizeof delay, "AUTO");
     else
-        snprintf(line, sizeof line, "INPUT DELAY %d", lobby_input_delay());
+        snprintf(delay, sizeof delay, "%d", lobby_input_delay());
+    if (o)
+        snprintf(line, sizeof line, "FREE PLAY %s  ALL BOATS %s  ALL TRACKS %s  DELAY %s",
+                 o->freeplay ? "ON" : "OFF", o->allboats ? "ON" : "OFF", o->alltracks ? "ON" : "OFF", delay);
+    else
+        snprintf(line, sizeof line, "INPUT DELAY %s", delay);
     vtext_set_string(4, ROOM_OPTS_ROW, C_GREY, 0, line);
 }
 
@@ -756,7 +759,7 @@ static MenuItem g_host_items[] = {
     {IT_BLANK},
     {IT_COMMAND, g_txt_pw, cmd_password, "Press TEST to set a password (empty = open lobby)"},
     {IT_BLANK},
-    {IT_FIELD, "INPUT DELAY", NULL, "More frames hide more latency. AUTO: 1 on a LAN, 3 online", g_delay_list,
+    {IT_FIELD, "INPUT DELAY", NULL, "More frames hide more latency. AUTO: grows with the racers", g_delay_list,
      &g_settings.net.lobby_delay, &g_delay_def},
     {IT_BLANK},
     {IT_SUBMENU, "GAME OPTIONS", opts_menu, "Free play, unlocks, selection times and difficulty for every player"},
